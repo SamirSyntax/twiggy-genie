@@ -1,0 +1,11 @@
+
+{
+  "name": "twiggy-genie",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:web": "pnpm --filter web dev",
+    "dev:api": "pnpm --filter api dev",
+    "dev:mcp": "pnpm --filter mcp-server dev"
+  }
+}
