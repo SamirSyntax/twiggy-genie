@@ -50,6 +50,8 @@ model User {
   cart          Cart?
   orders        Order[]
   confirmations Confirmation[]
+  latitude  Float?
+  longitude Float?
 }
 
 model Restaurant {

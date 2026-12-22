@@ -12,8 +12,10 @@ const profileSchema = z.object({
   city: z.string().trim().min(1).optional(),
   address: z.string().trim().min(1).optional(),
   budget: z.number().int().positive().optional(),
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional(),
 }).refine(
-  (data) => Object.keys(data).length > 0,
+  (data) => Object.values(data).some(value => value !== undefined),
   { message: "At least one profile field is required" }
 );
 
@@ -38,6 +40,8 @@ router.patch("/", authenticate, async (req, res) => {
         city: true,
         address: true,
         budget: true,
+        latitude: true,
+        longitude: true,
       },
     });
 
@@ -47,7 +51,6 @@ router.patch("/", authenticate, async (req, res) => {
     });
   } catch (error) {
     console.error("Profile update failed:", error);
-
     return res.status(500).json({
       error: "Failed to update profile",
     });
