@@ -14,6 +14,7 @@ import { startOrderSimulator } from "./services/orderSimulator.js";
 const app = express();
 const PORT = process.env.PORT || 4000;
 
+
 app.use(cors());
 app.use(express.json());
 app.use("/api/cart", cartRoutes);
@@ -28,6 +29,7 @@ app.get("/api/profile", authenticate, (req, res) => {
     profile: req.user,
   });
 });
+
 
 app.get("/", (req, res) => {
   res.json({

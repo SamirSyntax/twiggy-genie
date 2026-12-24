@@ -1,4 +1,3 @@
-
 import { Router } from "express";
 import { z } from "zod";
 import prisma from "../lib/prisma.js";
@@ -11,9 +10,97 @@ const addItemSchema = z.object({
   quantity: z.number().int().min(1).max(20).default(1),
 });
 
+const updateQuantitySchema = z.object({
+  quantity: z.number().int().min(1).max(20),
+});
+
+// Normalize allergen names to avoid mismatches such as
+// "peanuts" vs "peanut" and "tree nuts" vs "tree_nut".
+function normalizeAllergen(value: string): string {
+  const normalized = value
+    .toLowerCase()
+    .trim()
+    .replace(/[\s-]+/g, "_");
+
+  const aliases: Record<string, string> = {
+    peanuts: "peanut",
+    peanut: "peanut",
+    tree_nuts: "tree_nut",
+    tree_nut: "tree_nut",
+  };
+
+  return aliases[normalized] ?? normalized;
+}
+
+// Centralized dietary validation.
+function isDietAllowed(
+  diet: string,
+  vegType: string,
+  jainFriendly: boolean
+): boolean {
+  if (diet === "veg") {
+    return vegType === "veg";
+  }
+
+  if (diet === "jain") {
+    return vegType === "veg" && jainFriendly;
+  }
+
+  if (diet === "eggetarian") {
+    return vegType === "veg" || vegType === "egg";
+  }
+
+  return true;
+}
+
+// Centralized allergen validation.
+function getConflictingAllergens(
+  userAllergens: string[],
+  dishAllergens: string[]
+): string[] {
+  const restricted = new Set(userAllergens.map(normalizeAllergen));
+
+  return dishAllergens.filter((allergen) =>
+    restricted.has(normalizeAllergen(allergen))
+  );
+}
+
+// Validate a dish against the user's profile and restaurant status.
+function validateDishForUser(
+  user: {
+    diet: string;
+    allergens: string[];
+  },
+  dish: {
+    vegType: string;
+    jainFriendly: boolean;
+    allergens: string[];
+    restaurant: { isOpen: boolean };
+  }
+): string | null {
+  if (!dish.restaurant.isOpen) {
+    return "Restaurant is currently closed";
+  }
+
+  if (!isDietAllowed(user.diet, dish.vegType, dish.jainFriendly)) {
+    return "Dish does not match your dietary preference";
+  }
+
+  const conflicts = getConflictingAllergens(
+    user.allergens,
+    dish.allergens
+  );
+
+  if (conflicts.length > 0) {
+    return `Dish contains your restricted allergens: ${conflicts.join(", ")}`;
+  }
+
+  return null;
+}
+
+// POST /api/cart/items
 router.post("/items", authenticate, async (req, res) => {
   try {
-    // 1. Validate request body
     const validation = addItemSchema.safeParse(req.body);
 
     if (!validation.success) {
@@ -26,7 +113,6 @@ router.post("/items", authenticate, async (req, res) => {
     const { dishId, quantity } = validation.data;
     const user = req.user!;
 
-    // 2. Find the requested dish
     const dish = await prisma.dish.findUnique({
       where: { id: dishId },
       include: { restaurant: true },
@@ -38,53 +124,20 @@ router.post("/items", authenticate, async (req, res) => {
       });
     }
 
-    // 3. Check restaurant availability
-    if (!dish.restaurant.isOpen) {
+    const dishError = validateDishForUser(user, dish);
+
+    if (dishError) {
       return res.status(400).json({
-        error: "Restaurant is currently closed",
+        error: dishError,
       });
     }
 
-    // 4. Enforce dietary restrictions
-    const allowed =
-      user.diet === "veg"
-        ? dish.vegType === "veg"
-        : user.diet === "jain"
-        ? dish.vegType === "veg" && dish.jainFriendly
-        : user.diet === "eggetarian"
-        ? dish.vegType !== "nonveg"
-        : true;
-
-    if (!allowed) {
-      return res.status(400).json({
-        error: "Dish does not match your dietary preference",
-      });
-    }
-
-    // 5. Check allergens
-    const conflictingAllergens = dish.allergens.filter(
-      (allergen) =>
-        user.allergens.some(
-          (userAllergen) =>
-            userAllergen.toLowerCase() === allergen.toLowerCase()
-        )
-    );
-
-    if (conflictingAllergens.length > 0) {
-      return res.status(400).json({
-        error: "Dish contains your restricted allergens",
-        allergens: conflictingAllergens,
-      });
-    }
-
-    // 6. Create or retrieve the user's cart
     const cart = await prisma.cart.upsert({
       where: { userId: user.id },
       update: {},
       create: { userId: user.id },
     });
 
-    // 7. Ensure all cart items belong to the same restaurant
     const existingItems = await prisma.cartItem.findMany({
       where: { cartId: cart.id },
     });
@@ -108,7 +161,18 @@ router.post("/items", authenticate, async (req, res) => {
       }
     }
 
-    // 8. Add item or increase its quantity
+    const existingCartItem = existingItems.find(
+      (item) => item.dishId === dish.id
+    );
+
+    const newQuantity = (existingCartItem?.quantity ?? 0) + quantity;
+
+    if (newQuantity > 20) {
+      return res.status(400).json({
+        error: "Maximum quantity of 20 per dish exceeded",
+      });
+    }
+
     const cartItem = await prisma.cartItem.upsert({
       where: {
         cartId_dishId: {
@@ -117,7 +181,7 @@ router.post("/items", authenticate, async (req, res) => {
         },
       },
       update: {
-        quantity: { increment: quantity },
+        quantity: newQuantity,
       },
       create: {
         cartId: cart.id,
@@ -146,7 +210,7 @@ router.post("/items", authenticate, async (req, res) => {
   }
 });
 
-
+// GET /api/cart
 router.get("/", authenticate, async (req, res) => {
   try {
     const cart = await prisma.cart.findUnique({
@@ -175,17 +239,21 @@ router.get("/", authenticate, async (req, res) => {
       },
     });
 
-    const items = cart.items.map((item) => {
-      const dish = dishes.find((d) => d.id === item.dishId)!;
+    const items = cart.items.flatMap((item) => {
+      const dish = dishes.find((d) => d.id === item.dishId);
 
-      return {
+      if (!dish) {
+        return [];
+      }
+
+      return [{
         dishId: dish.id,
         dishName: dish.name,
         restaurant: dish.restaurant.name,
         quantity: item.quantity,
         unitPrice: dish.price,
         subtotal: dish.price * item.quantity,
-      };
+      }];
     });
 
     const totalAmount = items.reduce(
@@ -207,11 +275,7 @@ router.get("/", authenticate, async (req, res) => {
   }
 });
 
-
-const updateQuantitySchema = z.object({
-  quantity: z.number().int().min(1).max(20),
-});
-
+// PATCH /api/cart/items/:dishId
 router.patch("/items/:dishId", authenticate, async (req, res) => {
   try {
     const validation = updateQuantitySchema.safeParse(req.body);
@@ -224,13 +288,17 @@ router.patch("/items/:dishId", authenticate, async (req, res) => {
     }
 
     const { quantity } = validation.data;
-     const dishId = String(req.params.dishId);
+    const dishId = String(req.params.dishId);
+    const user = req.user!;
+
     const cart = await prisma.cart.findUnique({
-      where: { userId: req.user!.id },
+      where: { userId: user.id },
     });
 
     if (!cart) {
-      return res.status(404).json({ error: "Cart not found" });
+      return res.status(404).json({
+        error: "Cart not found",
+      });
     }
 
     const existingItem = await prisma.cartItem.findUnique({
@@ -245,6 +313,25 @@ router.patch("/items/:dishId", authenticate, async (req, res) => {
     if (!existingItem) {
       return res.status(404).json({
         error: "Item not found in your cart",
+      });
+    }
+
+    const dish = await prisma.dish.findUnique({
+      where: { id: dishId },
+      include: { restaurant: true },
+    });
+
+    if (!dish) {
+      return res.status(404).json({
+        error: "Dish not found",
+      });
+    }
+
+    const dishError = validateDishForUser(user, dish);
+
+    if (dishError) {
+      return res.status(400).json({
+        error: dishError,
       });
     }
 
@@ -267,6 +354,7 @@ router.patch("/items/:dishId", authenticate, async (req, res) => {
   }
 });
 
+// DELETE /api/cart/items/:dishId
 router.delete("/items/:dishId", authenticate, async (req, res) => {
   try {
     const dishId = String(req.params.dishId);
@@ -276,7 +364,9 @@ router.delete("/items/:dishId", authenticate, async (req, res) => {
     });
 
     if (!cart) {
-      return res.status(404).json({ error: "Cart not found" });
+      return res.status(404).json({
+        error: "Cart not found",
+      });
     }
 
     const existingItem = await prisma.cartItem.findUnique({

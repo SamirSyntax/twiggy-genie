@@ -2,15 +2,76 @@
 import { Router } from "express";
 import { authenticate } from "../middleware/auth.js";
 import prisma from "../lib/prisma.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 const router = Router();
 
+const HIGH_VALUE_THRESHOLD = 2000;
+
+// Normalize allergen names consistently.
+function normalizeAllergen(value: string): string {
+  const normalized = value
+    .toLowerCase()
+    .trim()
+    .replace(/[\s-]+/g, "_");
+
+  const aliases: Record<string, string> = {
+    peanuts: "peanut",
+    peanut: "peanut",
+    tree_nuts: "tree_nut",
+    tree_nut: "tree_nut",
+  };
+
+  return aliases[normalized] ?? normalized;
+}
+
+// Revalidate each dish against the user's current profile.
+function getDishRestrictionError(
+  user: { diet: string; allergens: string[] },
+  dish: {
+    vegType: string;
+    jainFriendly: boolean;
+    allergens: string[];
+  }
+): string | null {
+  const allowed =
+    user.diet === "veg"
+      ? dish.vegType === "veg"
+      : user.diet === "jain"
+      ? dish.vegType === "veg" && dish.jainFriendly
+      : user.diet === "eggetarian"
+      ? dish.vegType === "veg" || dish.vegType === "egg"
+      : true;
+
+  if (!allowed) {
+    return "Dish does not match your dietary preference";
+  }
+
+  const restricted = new Set(user.allergens.map(normalizeAllergen));
+
+  const conflicts = [
+    ...new Set(
+      dish.allergens
+        .map(normalizeAllergen)
+        .filter((allergen) => restricted.has(allergen))
+    ),
+  ];
+
+  if (conflicts.length > 0) {
+    return `Dish contains your restricted allergens: ${conflicts.join(", ")}`;
+  }
+
+  return null;
+}
+
+// POST /api/orders/preview
 router.post("/preview", authenticate, async (req, res) => {
   try {
+    const user = req.user!;
+
     const cart = await prisma.cart.findUnique({
-      where: { userId: req.user!.id },
+      where: { userId: user.id },
       include: { items: true },
     });
 
@@ -37,18 +98,29 @@ router.post("/preview", authenticate, async (req, res) => {
 
     const restaurantId = dishes[0].restaurantId;
 
-    if (
-      dishes.some((dish) => dish.restaurantId !== restaurantId)
-    ) {
+    if (dishes.some((dish) => dish.restaurantId !== restaurantId)) {
       return res.status(400).json({
         error: "Cart contains multiple restaurants",
       });
     }
 
-    if (!dishes[0].restaurant.isOpen) {
+    if (dishes.some((dish) => !dish.restaurant.isOpen)) {
       return res.status(400).json({
         error: "Restaurant is currently closed",
       });
+    }
+
+    // Recheck dietary and allergen restrictions at preview.
+    for (const dish of dishes) {
+      const restrictionError = getDishRestrictionError(user, dish);
+
+      if (restrictionError) {
+        return res.status(400).json({
+          error: restrictionError,
+          dishId: dish.id,
+          dishName: dish.name,
+        });
+      }
     }
 
     const items = cart.items.map((item) => {
@@ -77,7 +149,7 @@ router.post("/preview", authenticate, async (req, res) => {
     await prisma.confirmation.create({
       data: {
         id: confirmationId,
-        userId: req.user!.id,
+        userId: user.id,
         cartSnapshot,
         totalAmount,
         expiresAt: new Date(Date.now() + 5 * 60 * 1000),
@@ -91,6 +163,14 @@ router.post("/preview", authenticate, async (req, res) => {
       totalAmount,
       confirmationId,
       expiresInSeconds: 300,
+      requiresAdditionalConfirmation:
+        totalAmount > HIGH_VALUE_THRESHOLD,
+      ...(totalAmount > HIGH_VALUE_THRESHOLD
+        ? {
+            additionalConfirmationMessage:
+              "This order exceeds ₹2,000. Explicit additional confirmation is required before placement.",
+          }
+        : {}),
     });
   } catch (error) {
     console.error("Order preview failed:", error);
@@ -101,24 +181,26 @@ router.post("/preview", authenticate, async (req, res) => {
   }
 });
 
-
 const placeOrderSchema = z.object({
   confirmationId: z.string().uuid(),
+  highValueConfirmed: z.boolean().optional().default(false),
 });
 
+// POST /api/orders/place
 router.post("/place", authenticate, async (req, res) => {
   try {
     const validation = placeOrderSchema.safeParse(req.body);
 
     if (!validation.success) {
       return res.status(400).json({
-        error: "Invalid confirmation ID",
+        error: "Invalid order confirmation",
         details: validation.error.flatten(),
       });
     }
 
-    const { confirmationId } = validation.data;
-    const userId = req.user!.id;
+    const { confirmationId, highValueConfirmed } = validation.data;
+    const user = req.user!;
+    const userId = user.id;
 
     const confirmation = await prisma.confirmation.findFirst({
       where: {
@@ -159,10 +241,32 @@ router.post("/place", authenticate, async (req, res) => {
       });
     }
 
+    // Ensure all items still belong to one restaurant.
+    const restaurantId = dishes[0].restaurantId;
+
+    if (dishes.some((dish) => dish.restaurantId !== restaurantId)) {
+      return res.status(400).json({
+        error: "Cart contains multiple restaurants",
+      });
+    }
+
     if (dishes.some((dish) => !dish.restaurant.isOpen)) {
       return res.status(400).json({
         error: "Restaurant is currently closed",
       });
+    }
+
+    // Recheck restrictions immediately before placement.
+    for (const dish of dishes) {
+      const restrictionError = getDishRestrictionError(user, dish);
+
+      if (restrictionError) {
+        return res.status(400).json({
+          error: restrictionError,
+          dishId: dish.id,
+          dishName: dish.name,
+        });
+      }
     }
 
     const currentItems = cart.items.map((item) => {
@@ -183,13 +287,32 @@ router.post("/place", authenticate, async (req, res) => {
       )
     );
 
+    const currentTotal = currentItems.reduce(
+      (sum, item) => sum + item.subtotal,
+      0
+    );
+
     if (
       currentSnapshot !== confirmation.cartSnapshot ||
-      currentItems.reduce((sum, item) => sum + item.subtotal, 0) !==
-        confirmation.totalAmount
+      currentTotal !== confirmation.totalAmount
     ) {
       return res.status(409).json({
         error: "Cart changed after preview. Please preview again.",
+      });
+    }
+
+    // Require a separate explicit confirmation above ₹2,000.
+    // This does not consume the original confirmation ID.
+    if (
+      currentTotal > HIGH_VALUE_THRESHOLD &&
+      !highValueConfirmed
+    ) {
+      return res.status(428).json({
+        error: "Additional confirmation required",
+        message:
+          "Your order exceeds ₹2,000. Ask the user for explicit confirmation before placing it.",
+        totalAmount: currentTotal,
+        requiresAdditionalConfirmation: true,
       });
     }
 
@@ -254,6 +377,7 @@ router.post("/place", authenticate, async (req, res) => {
   }
 });
 
+// GET /api/orders/:id
 router.get("/:id", authenticate, async (req, res) => {
   try {
     const orderId = String(req.params.id);
@@ -263,9 +387,7 @@ router.get("/:id", authenticate, async (req, res) => {
         id: orderId,
         userId: req.user!.id,
       },
-      include: {
-        items: true,
-      },
+      include: { items: true },
     });
 
     if (!order) {
@@ -277,12 +399,14 @@ router.get("/:id", authenticate, async (req, res) => {
     return res.json({ order });
   } catch (error) {
     console.error("Order tracking failed:", error);
+
     return res.status(500).json({
       error: "Failed to track order",
     });
   }
 });
 
+// POST /api/orders/:id/cancel
 router.post("/:id/cancel", authenticate, async (req, res) => {
   try {
     const orderId = String(req.params.id);
@@ -295,7 +419,9 @@ router.post("/:id/cancel", authenticate, async (req, res) => {
     });
 
     if (!order) {
-      return res.status(404).json({ error: "Order not found" });
+      return res.status(404).json({
+        error: "Order not found",
+      });
     }
 
     if (order.status !== "PLACED") {
@@ -315,6 +441,7 @@ router.post("/:id/cancel", authenticate, async (req, res) => {
     });
   } catch (error) {
     console.error("Order cancellation failed:", error);
+
     return res.status(500).json({
       error: "Failed to cancel order",
     });

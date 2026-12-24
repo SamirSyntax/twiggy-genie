@@ -2,7 +2,7 @@
 import { Request, Response, NextFunction } from "express";
 import prisma from "../lib/prisma.js";
 
-// Extend Express Request to store authenticated user information
+// Extend Express Request with authenticated user information
 declare global {
   namespace Express {
     interface Request {
@@ -13,6 +13,8 @@ declare global {
         city: string;
         budget: number;
         address: string | null;
+        latitude: number | null;
+        longitude: number | null;
       };
     }
   }
@@ -49,6 +51,8 @@ export async function authenticate(
         city: true,
         budget: true,
         address: true,
+        latitude: true,
+        longitude: true,
       },
     });
 
@@ -59,7 +63,6 @@ export async function authenticate(
     }
 
     req.user = user;
-
     next();
   } catch (error) {
     console.error("Authentication failed:", error);
