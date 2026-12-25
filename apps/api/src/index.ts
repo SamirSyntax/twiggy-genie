@@ -10,6 +10,7 @@ import profileRoutes from "./routes/profile.js";
 import cartRoutes from "./routes/cart.js";
 import orderRoutes from "./routes/orders.js";
 import { startOrderSimulator } from "./services/orderSimulator.js";
+import agentRoutes from "./routes/agent.js";
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -22,6 +23,7 @@ app.use("/api/profile", profileRoutes);
 app.use("/api/restaurants", restaurantRoutes);
 app.use("/api/eval", evalRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/agent", agentRoutes);
 
 app.get("/api/profile", authenticate, (req, res) => {
   return res.json({
