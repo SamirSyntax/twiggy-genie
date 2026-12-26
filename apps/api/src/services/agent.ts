@@ -9,12 +9,12 @@ const HIGH_VALUE_THRESHOLD = 2000;
 const MAX_TOOL_ROUNDS = 6;
 
 const SYSTEM_PROMPT = `
-You are Genie, Twiggy Genie’s food ordering assistant.
+You are Genie, Twiggy Genie's food ordering assistant.
 
 Your job is to help users discover restaurants, browse menus,
 manage their carts, preview orders and track or cancel orders.
 
-Rules:
+General rules:
 - Use MCP tools for real restaurant, menu, cart and order information.
 - Never invent restaurant names, dishes, prices or availability.
 - Respect the user's dietary restrictions and allergens.
@@ -26,11 +26,26 @@ Rules:
 - You cannot place orders yourself. The backend handles order approval.
 - For orders above ₹2,000, explain that an additional approval is needed.
 - Be concise, friendly and helpful.
+
+Cart management rules:
+- Before modifying the cart, inspect the current live cart using view_cart.
+- The latest backend cart is authoritative. Older conversation history may be outdated.
+- When replacing a dish, use replace_cart_item with the exact oldDishId
+  from the live cart.
+- Never replace a dish by calling remove_from_cart followed by add_to_cart.
+- A replacement must stay within the same restaurant.
+- Respect dietary preferences, allergens and spice requirements.
+- If no suitable replacement exists in the same restaurant,
+  explain this and leave the cart unchanged.
+- After replacing an item, call view_cart again to verify the result
+  before telling the user it succeeded.
+- Never claim a cart modification succeeded unless the tool confirms it.
 `;
 
 function isYes(message: string): boolean {
-  return /^(yes|yes please|yeah|yep|confirm|confirm order|place it|go ahead|proceed)$/i
-    .test(message.trim());
+  return /^(yes|yes please|yeah|yep|confirm|confirm order|place it|go ahead|proceed)$/i.test(
+    message.trim()
+  );
 }
 
 function isNo(message: string): boolean {
@@ -81,7 +96,10 @@ export async function handleAgentMessage(
   if (isNo(message) && session.pendingConfirmationId) {
     await prisma.agentSession.update({
       where: { userId },
-      data: clearPendingApproval(),
+      data: {
+        ...clearPendingApproval(),
+        geminiInteractionId: null,
+      },
     });
 
     return {
@@ -97,7 +115,10 @@ export async function handleAgentMessage(
     if (!expiresAt || expiresAt.getTime() <= Date.now()) {
       await prisma.agentSession.update({
         where: { userId },
-        data: clearPendingApproval(),
+        data: {
+          ...clearPendingApproval(),
+          geminiInteractionId: null,
+        },
       });
 
       return {
@@ -138,18 +159,21 @@ export async function handleAgentMessage(
 
       const payload = parseToolResult(result);
 
-      await prisma.agentSession.update({
-        where: { userId },
-        data: clearPendingApproval(),
-      });
-
-      if (result.isError) {
+      if (result.isError || payload?.success === false || payload?.error) {
         return {
           reply: "I couldn't place the order. Please check your cart and try again.",
           action: "order_failed",
-          result,
+          result: payload ?? result,
         };
       }
+
+      await prisma.agentSession.update({
+        where: { userId },
+        data: {
+          ...clearPendingApproval(),
+          geminiInteractionId: null,
+        },
+      });
 
       return {
         reply: "Your order has been submitted successfully!",
@@ -183,19 +207,44 @@ export async function handleAgentMessage(
   const mcpClient = await createMcpClient(token);
 
   try {
+    // Fetch the current cart directly from the backend.
+    const liveCartResult = await mcpClient.callTool({
+      name: "view_cart",
+      arguments: {},
+    });
+
+    if (liveCartResult.isError) {
+      throw new Error("Could not retrieve the current cart.");
+    }
+
+    const liveCart = parseToolResult(liveCartResult);
+
+    if (liveCart === null) {
+      throw new Error("Could not read the current cart response.");
+    }
+
+    // This context is supplied on every message, including follow-ups.
+    const enrichedInput = `
+CURRENT LIVE CART (authoritative backend data):
+${JSON.stringify(liveCart)}
+
+USER MESSAGE:
+${message}
+`;
+
     let interaction: any;
 
     if (session.geminiInteractionId) {
       interaction = await ai.interactions.create({
         model: MODEL,
         previous_interaction_id: session.geminiInteractionId,
-        input: message,
+        input: enrichedInput,
         tools: selectedTools,
       });
     } else {
       interaction = await ai.interactions.create({
         model: MODEL,
-        input: `${SYSTEM_PROMPT}\n\nUser message: ${message}`,
+        input: `${SYSTEM_PROMPT}\n\n${enrichedInput}`,
         tools: selectedTools,
       });
     }

@@ -6,6 +6,8 @@ const REQUIRED_TOOLS = [
   "get_menu",
   "add_to_cart",
   "view_cart",
+  "remove_from_cart",
+  "replace_cart_item",
   "preview_order",
   "place_order",
   "track_order",

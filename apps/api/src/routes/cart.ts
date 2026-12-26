@@ -1,3 +1,4 @@
+
 import { Router } from "express";
 import { z } from "zod";
 import prisma from "../lib/prisma.js";
@@ -14,91 +15,72 @@ const updateQuantitySchema = z.object({
   quantity: z.number().int().min(1).max(20),
 });
 
-// Normalize allergen names to avoid mismatches such as
-// "peanuts" vs "peanut" and "tree nuts" vs "tree_nut".
+const replaceItemSchema = z.object({
+  oldDishId: z.string().min(1),
+  newDishId: z.string().min(1),
+  quantity: z.number().int().min(1).max(20).optional(),
+});
+
+// Normalize allergen names to handle common aliases.
 function normalizeAllergen(value: string): string {
   const normalized = value
-    .toLowerCase()
     .trim()
+    .toLowerCase()
     .replace(/[\s-]+/g, "_");
 
   const aliases: Record<string, string> = {
     peanuts: "peanut",
-    peanut: "peanut",
     tree_nuts: "tree_nut",
-    tree_nut: "tree_nut",
   };
 
-  return aliases[normalized] ?? normalized;
+  return aliases[normalized] || normalized;
 }
 
-// Centralized dietary validation.
-function isDietAllowed(
-  diet: string,
-  vegType: string,
-  jainFriendly: boolean
-): boolean {
-  if (diet === "veg") {
-    return vegType === "veg";
-  }
-
-  if (diet === "jain") {
-    return vegType === "veg" && jainFriendly;
-  }
-
-  if (diet === "eggetarian") {
-    return vegType === "veg" || vegType === "egg";
-  }
-
-  return true;
-}
-
-// Centralized allergen validation.
-function getConflictingAllergens(
-  userAllergens: string[],
-  dishAllergens: string[]
-): string[] {
-  const restricted = new Set(userAllergens.map(normalizeAllergen));
-
-  return dishAllergens.filter((allergen) =>
-    restricted.has(normalizeAllergen(allergen))
-  );
-}
-
-// Validate a dish against the user's profile and restaurant status.
+// Validate restaurant availability, diet and allergens.
 function validateDishForUser(
-  user: {
-    diet: string;
-    allergens: string[];
-  },
+  user: NonNullable<Express.Request["user"]>,
   dish: {
     vegType: string;
     jainFriendly: boolean;
     allergens: string[];
-    restaurant: { isOpen: boolean };
+    restaurant: {
+      isOpen: boolean;
+    };
   }
 ): string | null {
   if (!dish.restaurant.isOpen) {
     return "Restaurant is currently closed";
   }
 
-  if (!isDietAllowed(user.diet, dish.vegType, dish.jainFriendly)) {
+  const dietAllowed =
+    user.diet === "veg"
+      ? dish.vegType === "veg"
+      : user.diet === "jain"
+      ? dish.vegType === "veg" && dish.jainFriendly
+      : user.diet === "eggetarian"
+      ? ["veg", "egg"].includes(dish.vegType)
+      : true;
+
+  if (!dietAllowed) {
     return "Dish does not match your dietary preference";
   }
 
-  const conflicts = getConflictingAllergens(
-    user.allergens,
-    dish.allergens
+  const userAllergens = user.allergens.map(normalizeAllergen);
+
+  const conflictingAllergens = dish.allergens.filter(
+    (allergen) =>
+      userAllergens.includes(normalizeAllergen(allergen))
   );
 
-  if (conflicts.length > 0) {
-    return `Dish contains your restricted allergens: ${conflicts.join(", ")}`;
+  if (conflictingAllergens.length > 0) {
+    return `Dish contains your restricted allergens: ${conflictingAllergens.join(", ")}`;
   }
 
   return null;
 }
 
 // POST /api/cart/items
+// Add a dish to the cart.
 router.post("/items", authenticate, async (req, res) => {
   try {
     const validation = addItemSchema.safeParse(req.body);
@@ -138,6 +120,7 @@ router.post("/items", authenticate, async (req, res) => {
       create: { userId: user.id },
     });
 
+    // All dishes in a cart must belong to the same restaurant.
     const existingItems = await prisma.cartItem.findMany({
       where: { cartId: cart.id },
     });
@@ -149,27 +132,38 @@ router.post("/items", authenticate, async (req, res) => {
             in: existingItems.map((item) => item.dishId),
           },
         },
-        select: { restaurantId: true },
+        select: {
+          restaurantId: true,
+        },
       });
 
-      const existingRestaurantId = existingDishes[0]?.restaurantId;
+      const existingRestaurantId =
+        existingDishes[0]?.restaurantId;
 
       if (existingRestaurantId !== dish.restaurantId) {
         return res.status(409).json({
-          error: "Your cart already contains items from another restaurant",
+          error:
+            "Your cart already contains items from another restaurant",
         });
       }
     }
 
-    const existingCartItem = existingItems.find(
-      (item) => item.dishId === dish.id
-    );
+    // Prevent cumulative quantity from exceeding 20.
+    const existingCartItem = await prisma.cartItem.findUnique({
+      where: {
+        cartId_dishId: {
+          cartId: cart.id,
+          dishId: dish.id,
+        },
+      },
+    });
 
-    const newQuantity = (existingCartItem?.quantity ?? 0) + quantity;
+    const finalQuantity =
+      (existingCartItem?.quantity ?? 0) + quantity;
 
-    if (newQuantity > 20) {
+    if (finalQuantity > 20) {
       return res.status(400).json({
-        error: "Maximum quantity of 20 per dish exceeded",
+        error: "Maximum quantity of 20 exceeded",
       });
     }
 
@@ -181,7 +175,7 @@ router.post("/items", authenticate, async (req, res) => {
         },
       },
       update: {
-        quantity: newQuantity,
+        quantity: { increment: quantity },
       },
       create: {
         cartId: cart.id,
@@ -195,6 +189,7 @@ router.post("/items", authenticate, async (req, res) => {
       item: {
         dishId: dish.id,
         dishName: dish.name,
+        restaurantId: dish.restaurantId,
         restaurant: dish.restaurant.name,
         quantity: cartItem.quantity,
         unitPrice: dish.price,
@@ -210,7 +205,138 @@ router.post("/items", authenticate, async (req, res) => {
   }
 });
 
+// POST /api/cart/replace
+// Atomically replace a dish with another dish from the same restaurant.
+router.post("/replace", authenticate, async (req, res) => {
+  try {
+    const validation = replaceItemSchema.safeParse(req.body);
+
+    if (!validation.success) {
+      return res.status(400).json({
+        error: "Invalid replacement request",
+        details: validation.error.flatten(),
+      });
+    }
+
+    const { oldDishId, newDishId, quantity } = validation.data;
+    const user = req.user!;
+
+    if (oldDishId === newDishId) {
+      return res.status(400).json({
+        error: "The replacement dish must be different",
+      });
+    }
+
+    const cart = await prisma.cart.findUnique({
+      where: { userId: user.id },
+    });
+
+    if (!cart) {
+      return res.status(404).json({
+        error: "Cart not found",
+      });
+    }
+
+    const replacement = await prisma.$transaction(async (tx) => {
+      const oldItem = await tx.cartItem.findUnique({
+        where: {
+          cartId_dishId: {
+            cartId: cart.id,
+            dishId: oldDishId,
+          },
+        },
+      });
+
+      if (!oldItem) {
+        throw new Error("Original dish is not in your cart");
+      }
+
+      const [oldDish, newDish] = await Promise.all([
+        tx.dish.findUnique({
+          where: { id: oldDishId },
+          include: { restaurant: true },
+        }),
+        tx.dish.findUnique({
+          where: { id: newDishId },
+          include: { restaurant: true },
+        }),
+      ]);
+
+      if (!oldDish || !newDish) {
+        throw new Error("Original or replacement dish not found");
+      }
+
+      // Enforce the same-restaurant rule.
+      if (oldDish.restaurantId !== newDish.restaurantId) {
+        throw new Error(
+          "Replacement must belong to the same restaurant as the original dish"
+        );
+      }
+
+      // Recheck dietary restrictions, allergens and availability.
+      const dishError = validateDishForUser(user, newDish);
+
+      if (dishError) {
+        throw new Error(dishError);
+      }
+
+      // Avoid duplicate entries for the replacement dish.
+      const otherItems = await tx.cartItem.findMany({
+        where: {
+          cartId: cart.id,
+          dishId: { not: oldDishId },
+        },
+      });
+
+      if (otherItems.some((item) => item.dishId === newDishId)) {
+        throw new Error(
+          "Replacement dish is already in your cart"
+        );
+      }
+
+      const finalQuantity = quantity ?? oldItem.quantity;
+
+      await tx.cartItem.delete({
+        where: { id: oldItem.id },
+      });
+
+      await tx.cartItem.create({
+        data: {
+          cartId: cart.id,
+          dishId: newDishId,
+          quantity: finalQuantity,
+        },
+      });
+
+      return {
+        oldDish: oldDish.name,
+        newDish: newDish.name,
+        restaurantId: newDish.restaurantId,
+        restaurant: newDish.restaurant.name,
+        quantity: finalQuantity,
+        unitPrice: newDish.price,
+        subtotal: newDish.price * finalQuantity,
+      };
+    });
+
+    return res.json({
+      message: "Cart item replaced successfully",
+      replacement,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Replacement failed";
+
+    return res.status(400).json({
+      error: message,
+    });
+  }
+});
+
 // GET /api/cart
+// Retrieve the current user's cart.
 router.get("/", authenticate, async (req, res) => {
   try {
     const cart = await prisma.cart.findUnique({
@@ -239,21 +365,24 @@ router.get("/", authenticate, async (req, res) => {
       },
     });
 
-    const items = cart.items.flatMap((item) => {
-      const dish = dishes.find((d) => d.id === item.dishId);
+    const items = cart.items.map((item) => {
+      const dish = dishes.find(
+        (d) => d.id === item.dishId
+      );
 
       if (!dish) {
-        return [];
+        throw new Error(`Dish ${item.dishId} no longer exists`);
       }
 
-      return [{
+      return {
         dishId: dish.id,
         dishName: dish.name,
+        restaurantId: dish.restaurantId,
         restaurant: dish.restaurant.name,
         quantity: item.quantity,
         unitPrice: dish.price,
         subtotal: dish.price * item.quantity,
-      }];
+      };
     });
 
     const totalAmount = items.reduce(
@@ -262,7 +391,10 @@ router.get("/", authenticate, async (req, res) => {
     );
 
     return res.json({
-      itemCount: items.reduce((sum, item) => sum + item.quantity, 0),
+      itemCount: items.reduce(
+        (sum, item) => sum + item.quantity,
+        0
+      ),
       items,
       totalAmount,
     });
@@ -276,6 +408,8 @@ router.get("/", authenticate, async (req, res) => {
 });
 
 // PATCH /api/cart/items/:dishId
+// Update an item's quantity.
+
 router.patch("/items/:dishId", authenticate, async (req, res) => {
   try {
     const validation = updateQuantitySchema.safeParse(req.body);
@@ -354,7 +488,9 @@ router.patch("/items/:dishId", authenticate, async (req, res) => {
   }
 });
 
+
 // DELETE /api/cart/items/:dishId
+// Remove an item from the cart.
 router.delete("/items/:dishId", authenticate, async (req, res) => {
   try {
     const dishId = String(req.params.dishId);

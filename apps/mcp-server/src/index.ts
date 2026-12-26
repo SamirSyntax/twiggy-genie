@@ -373,6 +373,90 @@ server.registerTool(
   }
 );
 
+// TOOL: Remove item from cart
+server.registerTool(
+  "remove_from_cart",
+  {
+    description:
+      "Remove a dish completely from the authenticated user's cart. Use this when the user explicitly asks to remove or replace an existing dish.",
+    inputSchema: z.object({
+      dishId: z.string(),
+    }),
+  },
+  async (args) => {
+    try {
+      const result = await commerceApi(
+        `/api/cart/items/${encodeURIComponent(args.dishId)}`,
+        token,
+        "DELETE"
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result),
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text:
+              error instanceof Error
+                ? error.message
+                : "Could not remove item from cart",
+          },
+        ],
+      };
+    }
+  }
+);
+// TOOL: Atomically replace a cart item
+server.registerTool(
+  "replace_cart_item",
+  {
+    description:
+      "Atomically replace an existing cart dish with another dish from the same restaurant. Always use this instead of remove_from_cart plus add_to_cart when replacing a dish.",
+    inputSchema: z.object({
+      oldDishId: z.string().min(1),
+      newDishId: z.string().min(1),
+      quantity: z.number().int().min(1).max(20).optional(),
+    }),
+  },
+  async (args) => {
+    try {
+      const result = await commerceApi(
+        "/api/cart/replace",
+        token,
+        "POST",
+        {
+          oldDishId: args.oldDishId,
+          newDishId: args.newDishId,
+          quantity: args.quantity,
+        }
+      );
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    } catch (error) {
+      return {
+        isError: true,
+        content: [{
+          type: "text",
+          text: error instanceof Error
+            ? error.message
+            : "Could not replace cart item",
+        }],
+      };
+    }
+  }
+);
+
  // TOOL: Preview order
  server.registerTool(
    "preview_order",
