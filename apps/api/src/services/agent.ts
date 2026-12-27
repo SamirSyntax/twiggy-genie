@@ -8,6 +8,12 @@ const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const HIGH_VALUE_THRESHOLD = 2000;
 const MAX_TOOL_ROUNDS = 6;
 
+type AgentEvent =
+  | { type: "tool_start"; tool: string }
+  | { type: "tool_result"; tool: string; success: boolean };
+
+type AgentEventCallback = (event: AgentEvent) => void;
+
 const SYSTEM_PROMPT = `
 You are Genie, Twiggy Genie's food ordering assistant.
 
@@ -90,7 +96,8 @@ function parseToolResult(result: any): any {
 export async function handleAgentMessage(
   userId: string,
   token: string,
-  message: string
+  message: string,
+  onEvent?: AgentEventCallback
 ) {
   const toolCalls: string[] = [];
 
@@ -101,10 +108,33 @@ export async function handleAgentMessage(
   ) {
     toolCalls.push(name);
 
-    return client.callTool({
-      name,
-      arguments: args,
+    onEvent?.({
+      type: "tool_start",
+      tool: name,
     });
+
+    try {
+      const result = await client.callTool({
+        name,
+        arguments: args,
+      });
+
+      onEvent?.({
+        type: "tool_result",
+        tool: name,
+        success: !result.isError,
+      });
+
+      return result;
+    } catch (error) {
+      onEvent?.({
+        type: "tool_result",
+        tool: name,
+        success: false,
+      });
+
+      throw error;
+    }
   }
 
   const session = await prisma.agentSession.upsert({

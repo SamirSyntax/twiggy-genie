@@ -39,6 +39,7 @@ enum OrderStatus {
 model User {
   id        String   @id @default(cuid())
   token     String   @unique
+  name      String   @default("Food Genie User")
   diet      Diet
   allergens String[]
   city      String

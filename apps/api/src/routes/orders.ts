@@ -4,10 +4,81 @@ import { authenticate } from "../middleware/auth.js";
 import prisma from "../lib/prisma.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import {
+  publishOrderStatus,
+  subscribeToOrder,
+} from "../services/orderEvents.js";
 
 const router = Router();
 
 const HIGH_VALUE_THRESHOLD = 2000;
+
+// GET /api/orders/:id/events
+// Authenticated live order-status stream.
+router.get("/:id/events", authenticate, async (req, res) => {
+  try {
+    const orderId = String(req.params.id);
+
+    const order = await prisma.order.findFirst({
+      where: {
+        id: orderId,
+        userId: req.user!.id,
+      },
+      select: {
+        id: true,
+        status: true,
+        updatedAt: true,
+      },
+    });
+
+    if (!order) {
+      return res.status(404).json({
+        error: "Order not found",
+      });
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+
+    // Send the current status immediately after connecting.
+    res.write(
+      `event: order_status\n data: ${JSON.stringify({
+        orderId: order.id,
+        status: order.status,
+        updatedAt: order.updatedAt.toISOString(),
+      })}\n\n`.replace("\n data:", "\ndata:")
+    );
+
+    const unsubscribe = subscribeToOrder(orderId, (event) => {
+      res.write(
+        `event: order_status\ndata: ${JSON.stringify(event)}\n\n`
+      );
+    });
+
+    // Keep the connection alive.
+    const heartbeat = setInterval(() => {
+      res.write(": keep-alive\n\n");
+    }, 20_000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  } catch (error) {
+    console.error("Order event stream failed:", error);
+
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: "Failed to start order event stream",
+      });
+    }
+
+    res.end();
+  }
+});
 
 // Normalize allergen names consistently.
 function normalizeAllergen(value: string): string {
@@ -434,7 +505,11 @@ router.post("/:id/cancel", authenticate, async (req, res) => {
       where: { id: orderId },
       data: { status: "CANCELLED" },
     });
-
+    publishOrderStatus({
+  orderId: cancelledOrder.id,
+  status: cancelledOrder.status,
+  updatedAt: cancelledOrder.updatedAt.toISOString(),
+});
     return res.json({
       message: "Order cancelled successfully",
       order: cancelledOrder,
