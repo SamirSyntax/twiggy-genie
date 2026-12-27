@@ -10,8 +10,10 @@ import { commerceApi } from "./lib/commerceApi.js";
 const PORT = Number(process.env.MCP_PORT || 4001);
 const API_BASE_URL = process.env.API_BASE_URL || "http://localhost:4000";
 
-const app = createMcpExpressApp();
-
+const app = createMcpExpressApp({
+  host: "0.0.0.0",
+  allowedHosts: ["twiggy-genie-mcp-vaag.onrender.com"],
+});
 app.use(express.json());
 
 // Health check
@@ -668,6 +670,8 @@ app.all("/mcp", async (req: Request, res: Response) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Twiggy Genie MCP server running on port ${PORT}`);
+app.listen(Number(process.env.PORT || PORT), "0.0.0.0", () => {
+  console.log(
+    `Twiggy Genie MCP server running on port ${process.env.PORT || PORT}`
+  );
 });
