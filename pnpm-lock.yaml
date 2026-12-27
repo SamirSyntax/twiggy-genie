@@ -6,7 +6,17 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.12
+        version: 26.6.12
+      dotenv:
+        specifier: ^18.0.10
+        version: 18.0.10
+      typescript:
+        specifier: ^7.1.2
+        version: 7.1.2
 
   apps/api:
     dependencies:

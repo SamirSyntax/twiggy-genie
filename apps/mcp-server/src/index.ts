@@ -1,4 +1,3 @@
-
 import express from "express";
 import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
@@ -82,7 +81,7 @@ app.all("/mcp", async (req: Request, res: Response) => {
       "search_restaurants",
       {
         description:
-          "Search restaurants by city, cuisine, rating, price, distance and estimated delivery time.",
+          "Search restaurants only in the authenticated user profile city, with optional cuisine, rating, price, distance and estimated delivery time filters. The city is fixed by the authenticated profile; do not attempt to override it.",
         inputSchema: z.object({
           city: z.string().optional(),
           cuisine: z.string().optional(),
@@ -98,7 +97,8 @@ app.all("/mcp", async (req: Request, res: Response) => {
         try {
           const params = new URLSearchParams();
 
-          params.set("city", args.city || userProfile.city);
+          // City is bound to the authenticated profile. Ignore model-supplied city.
+          params.set("city", userProfile.city);
 
           if (args.cuisine) params.set("cuisine", args.cuisine);
 
@@ -228,39 +228,37 @@ app.all("/mcp", async (req: Request, res: Response) => {
             [key: string]: unknown;
           };
 
+          const normalizeAllergen = (value: string) => {
+            const normalized = value.trim().toLowerCase();
 
+            const aliases: Record<string, string> = {
+              peanuts: "peanut",
+              "tree nuts": "tree_nut",
+              "tree-nuts": "tree_nut",
+            };
 
-const normalizeAllergen = (value: string) => {
-  const normalized = value.trim().toLowerCase();
+            return aliases[normalized] || normalized;
+          };
 
-  const aliases: Record<string, string> = {
-    peanuts: "peanut",
-    "tree nuts": "tree_nut",
-    "tree-nuts": "tree_nut",
-  };
+          const allergens = (userProfile.allergens || []).map(
+            normalizeAllergen
+          );
 
-  return aliases[normalized] || normalized;
-};
+          if (Array.isArray(result.menu)) {
+            result.menu = result.menu.filter((dish) => {
+              const dietAllowed =
+                userProfile.diet !== "eggetarian" ||
+                ["veg", "egg"].includes(dish.vegType);
 
-const allergens = (userProfile.allergens || []).map(
-  normalizeAllergen
-);
+              const allergenSafe = !dish.allergens?.some(
+                (allergen) => allergens.includes(normalizeAllergen(allergen))
+              );
 
-if (Array.isArray(result.menu)) {
-  result.menu = result.menu.filter((dish) => {
-    const dietAllowed =
-      userProfile.diet !== "eggetarian" ||
-      ["veg", "egg"].includes(dish.vegType);
+              return dietAllowed && allergenSafe;
+            });
 
-    const allergenSafe = !dish.allergens?.some(
-      (allergen) => allergens.includes(normalizeAllergen(allergen))
-    );
-
-    return dietAllowed && allergenSafe;
-  });
-
-  result.count = result.menu.length;
-}
+            result.count = result.menu.length;
+          }
 
           return {
             content: [
@@ -286,354 +284,355 @@ if (Array.isArray(result.menu)) {
         }
       }
     );
-    // TOOL: Add item to cart
-server.registerTool(
-  "add_to_cart",
-  {
-    description:
-      "Add a dish to the authenticated user's shopping cart.",
-    inputSchema: z.object({
-      dishId: z.string(),
-      quantity: z.number().int().min(1).max(20).default(1),
-    }),
-  },
-  async (args) => {
-    try {
-      const result = await commerceApi(
-        "/api/cart/items",
-        token,
-        "POST",
-        {
-          dishId: args.dishId,
-          quantity: args.quantity,
+
+    // TOOL 3: Add item to cart
+    server.registerTool(
+      "add_to_cart",
+      {
+        description:
+          "Add a dish to the authenticated user's shopping cart.",
+        inputSchema: z.object({
+          dishId: z.string(),
+          quantity: z.number().int().min(1).max(20).default(1),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            "/api/cart/items",
+            token,
+            "POST",
+            {
+              dishId: args.dishId,
+              quantity: args.quantity,
+            }
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not add item to cart",
+              },
+            ],
+          };
         }
-      );
+      }
+    );
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result),
-          },
-        ],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text:
-              error instanceof Error
-                ? error.message
-                : "Could not add item to cart",
-          },
-        ],
-      };
-    }
-  }
-);
-// TOOL: View cart
-server.registerTool(
-  "view_cart",
-  {
-    description:
-      "View all items in the authenticated user's shopping cart, including quantities and total amount.",
-    inputSchema: z.object({}),
-  },
-  async () => {
-    try {
-      const result = await commerceApi(
-        "/api/cart",
-        token
-      );
+    // TOOL 4: View cart
+    server.registerTool(
+      "view_cart",
+      {
+        description:
+          "View all items in the authenticated user's shopping cart, including quantities and total amount.",
+        inputSchema: z.object({}),
+      },
+      async () => {
+        try {
+          const result = await commerceApi(
+            "/api/cart",
+            token
+          );
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result),
-          },
-        ],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text:
-              error instanceof Error
-                ? error.message
-                : "Could not retrieve cart",
-          },
-        ],
-      };
-    }
-  }
-);
-
-// TOOL: Remove item from cart
-server.registerTool(
-  "remove_from_cart",
-  {
-    description:
-      "Remove a dish completely from the authenticated user's cart. Use this when the user explicitly asks to remove or replace an existing dish.",
-    inputSchema: z.object({
-      dishId: z.string(),
-    }),
-  },
-  async (args) => {
-    try {
-      const result = await commerceApi(
-        `/api/cart/items/${encodeURIComponent(args.dishId)}`,
-        token,
-        "DELETE"
-      );
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result),
-          },
-        ],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text:
-              error instanceof Error
-                ? error.message
-                : "Could not remove item from cart",
-          },
-        ],
-      };
-    }
-  }
-);
-// TOOL: Atomically replace a cart item
-server.registerTool(
-  "replace_cart_item",
-  {
-    description:
-      "Atomically replace an existing cart dish with another dish from the same restaurant. Always use this instead of remove_from_cart plus add_to_cart when replacing a dish.",
-    inputSchema: z.object({
-      oldDishId: z.string().min(1),
-      newDishId: z.string().min(1),
-      quantity: z.number().int().min(1).max(20).optional(),
-    }),
-  },
-  async (args) => {
-    try {
-      const result = await commerceApi(
-        "/api/cart/replace",
-        token,
-        "POST",
-        {
-          oldDishId: args.oldDishId,
-          newDishId: args.newDishId,
-          quantity: args.quantity,
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not retrieve cart",
+              },
+            ],
+          };
         }
-      );
+      }
+    );
 
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [{
-          type: "text",
-          text: error instanceof Error
-            ? error.message
-            : "Could not replace cart item",
-        }],
-      };
-    }
-  }
-);
+    // TOOL 5: Remove item from cart
+    server.registerTool(
+      "remove_from_cart",
+      {
+        description:
+          "Remove a dish completely from the authenticated user's cart. Use this when the user explicitly asks to remove or replace an existing dish.",
+        inputSchema: z.object({
+          dishId: z.string(),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            `/api/cart/items/${encodeURIComponent(args.dishId)}`,
+            token,
+            "DELETE"
+          );
 
- // TOOL: Preview order
- server.registerTool(
-   "preview_order",
-   {
-     description:
-       "Preview the current cart, calculate the total and generate a confirmation ID before placing an order.",
-     inputSchema: z.object({}),
-   },
-   async () => {
-     try {
-       const result = await commerceApi(
-         "/api/orders/preview",
-         token,
-         "POST"
-       );
-
-       return {
-         content: [
-           {
-             type: "text",
-             text: JSON.stringify(result),
-           },
-         ],
-       };
-     } catch (error) {
-       return {
-         isError: true,
-         content: [
-           {
-             type: "text",
-             text:
-               error instanceof Error
-                 ? error.message
-                 : "Could not preview order",
-           },
-         ],
-       };
-     }
-   }
- );
-
- // TOOL: Place order
-
-server.registerTool(
-  "place_order",
-  {
-    description:
-      "Place an order using the valid confirmation ID returned by preview_order. Never place an order without explicit user confirmation. For orders above ₹2,000, set highValueConfirmed to true only after the user explicitly approves the additional confirmation.",
-    inputSchema: z.object({
-      confirmationId: z.string().uuid(),
-      highValueConfirmed: z.boolean().optional().default(false),
-    }),
-  },
-  async (args) => {
-    try {
-      const result = await commerceApi(
-        "/api/orders/place",
-        token,
-        "POST",
-        {
-          confirmationId: args.confirmationId,
-          highValueConfirmed: args.highValueConfirmed,
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not remove item from cart",
+              },
+            ],
+          };
         }
-      );
+      }
+    );
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result),
-          },
-        ],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text:
-              error instanceof Error
+    // TOOL 6: Atomically replace a cart item
+    server.registerTool(
+      "replace_cart_item",
+      {
+        description:
+          "Atomically replace an existing cart dish with another dish from the same restaurant. Always use this instead of remove_from_cart plus add_to_cart when replacing a dish.",
+        inputSchema: z.object({
+          oldDishId: z.string().min(1),
+          newDishId: z.string().min(1),
+          quantity: z.number().int().min(1).max(20).optional(),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            "/api/cart/replace",
+            token,
+            "POST",
+            {
+              oldDishId: args.oldDishId,
+              newDishId: args.newDishId,
+              quantity: args.quantity,
+            }
+          );
+
+          return {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [{
+              type: "text",
+              text: error instanceof Error
                 ? error.message
-                : "Could not place order",
-          },
-        ],
-      };
-    }
-  }
-);
+                : "Could not replace cart item",
+            }],
+          };
+        }
+      }
+    );
 
- // TOOL: Track order
- server.registerTool(
-   "track_order",
-   {
-     description:
-       "Track an order and retrieve its current status and details.",
-     inputSchema: z.object({
-       orderId: z.string().min(1),
-     }),
-   },
-   async (args) => {
-     try {
-       const result = await commerceApi(
-         `/api/orders/${encodeURIComponent(args.orderId)}`,
-         token
-       );
+    // TOOL 7: Preview order
+    server.registerTool(
+      "preview_order",
+      {
+        description:
+          "Preview the current cart, calculate the total and generate a confirmation ID before placing an order.",
+        inputSchema: z.object({}),
+      },
+      async () => {
+        try {
+          const result = await commerceApi(
+            "/api/orders/preview",
+            token,
+            "POST"
+          );
 
-       return {
-         content: [
-           {
-             type: "text",
-             text: JSON.stringify(result),
-           },
-         ],
-       };
-     } catch (error) {
-       return {
-         isError: true,
-         content: [
-           {
-             type: "text",
-             text:
-               error instanceof Error
-                 ? error.message
-                 : "Could not track order",
-           },
-         ],
-       };
-     }
-   }
- );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not preview order",
+              },
+            ],
+          };
+        }
+      }
+    );
 
- // TOOL: Cancel order
- server.registerTool(
-   "cancel_order",
-   {
-     description:
-       "Cancel an order if its current status allows cancellation.",
-     inputSchema: z.object({
-       orderId: z.string().min(1),
-     }),
-   },
-   async (args) => {
-     try {
-       const result = await commerceApi(
-         `/api/orders/${encodeURIComponent(args.orderId)}/cancel`,
-         token,
-         "POST"
-       );
+    // TOOL 8: Place order
+    server.registerTool(
+      "place_order",
+      {
+        description:
+          "Place an order using the valid confirmation ID returned by preview_order. Never place an order without explicit user confirmation. For orders above ₹2,000, set highValueConfirmed to true only after the user explicitly approves the additional confirmation.",
+        inputSchema: z.object({
+          confirmationId: z.string().uuid(),
+          highValueConfirmed: z.boolean().optional().default(false),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            "/api/orders/place",
+            token,
+            "POST",
+            {
+              confirmationId: args.confirmationId,
+              highValueConfirmed: args.highValueConfirmed,
+            }
+          );
 
-       return {
-         content: [
-           {
-             type: "text",
-             text: JSON.stringify(result),
-           },
-         ],
-       };
-     } catch (error) {
-       return {
-         isError: true,
-         content: [
-           {
-             type: "text",
-             text:
-               error instanceof Error
-                 ? error.message
-                 : "Could not cancel order",
-           },
-         ],
-       };
-     }
-   }
- );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not place order",
+              },
+            ],
+          };
+        }
+      }
+    );
 
+    // TOOL 9: Track order
+    server.registerTool(
+      "track_order",
+      {
+        description:
+          "Track an order and retrieve its current status and details.",
+        inputSchema: z.object({
+          orderId: z.string().min(1),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            `/api/orders/${encodeURIComponent(args.orderId)}`,
+            token
+          );
 
-    // TOOL 3: Ping
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not track order",
+              },
+            ],
+          };
+        }
+      }
+    );
+
+    // TOOL 10: Cancel order
+    server.registerTool(
+      "cancel_order",
+      {
+        description:
+          "Cancel an order if its current status allows cancellation.",
+        inputSchema: z.object({
+          orderId: z.string().min(1),
+        }),
+      },
+      async (args) => {
+        try {
+          const result = await commerceApi(
+            `/api/orders/${encodeURIComponent(args.orderId)}/cancel`,
+            token,
+            "POST"
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result),
+              },
+            ],
+          };
+        } catch (error) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  error instanceof Error
+                    ? error.message
+                    : "Could not cancel order",
+              },
+            ],
+          };
+        }
+      }
+    );
+
+    // TOOL 11: Ping
     server.registerTool(
       "ping",
       {
