@@ -13,6 +13,32 @@ const router = Router();
 
 const HIGH_VALUE_THRESHOLD = 2000;
 
+// GET /api/orders - the signed-in user's order history.
+router.get("/", authenticate, async (req, res) => {
+  try {
+    const orders = await prisma.order.findMany({
+      where: { userId: req.user!.id },
+      include: { items: true },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    });
+
+    // Order rows don't store the restaurant, so look it up from the dishes.
+    const dishes = await prisma.dish.findMany({
+      where: { id: { in: orders.flatMap((o) => o.items.map((i) => i.dishId)) } },
+      select: { id: true, restaurant: { select: { name: true } } },
+    });
+    const names = new Map(dishes.map((d) => [d.id, d.restaurant.name]));
+
+    return res.json({
+      orders: orders.map((o) => ({ ...o, restaurant: names.get(o.items[0]?.dishId) })),
+    });
+  } catch (error) {
+    console.error("Order history failed:", error);
+    return res.status(500).json({ error: "Failed to retrieve order history" });
+  }
+});
+
 // GET /api/orders/:id/events
 // Authenticated live order-status stream.
 router.get("/:id/events", authenticate, async (req, res) => {

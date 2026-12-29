@@ -7,6 +7,7 @@ import { authenticate } from "../middleware/auth.js";
 const router = Router();
 
 const profileSchema = z.object({
+  name: z.string().trim().min(1).max(60).optional(),
   diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]).optional(),
   allergens: z.array(z.string().trim().min(1)).optional(),
   city: z.string().trim().min(1).optional(),
@@ -35,6 +36,8 @@ router.patch("/", authenticate, async (req, res) => {
       data: validation.data,
       select: {
         id: true,
+        name: true,
+        createdAt: true,
         diet: true,
         allergens: true,
         city: true,

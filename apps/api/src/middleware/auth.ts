@@ -8,6 +8,8 @@ declare global {
     interface Request {
       user?: {
         id: string;
+        name: string;
+        createdAt: Date;
         diet: string;
         allergens: string[];
         city: string;
@@ -46,6 +48,8 @@ export async function authenticate(
       where: { token },
       select: {
         id: true,
+        name: true,
+        createdAt: true,
         diet: true,
         allergens: true,
         city: true,

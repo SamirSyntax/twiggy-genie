@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
@@ -12,7 +13,7 @@ const API_BASE_URL = process.env.API_BASE_URL || "http://localhost:4000";
 
 const app = createMcpExpressApp({
   host: "0.0.0.0",
-  allowedHosts: ["twiggy-genie-mcp-vaag.onrender.com"],
+  allowedHosts: ["twiggy-genie-mcp-vaag.onrender.com", "localhost", "127.0.0.1"],
 });
 app.use(express.json());
 
